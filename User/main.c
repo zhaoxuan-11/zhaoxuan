@@ -1,114 +1,84 @@
 /**
- * ???????STM32F103VET6 棗 RGB ???
- * Keil MDK / 礦ision 5 ?????(??? CMSIS,????????)
- *
- * ?????:??_??????_2020-05-06.pdf ? 2 ?
- *   LED_R -> PB5 (TIM3_CH2),?????
- *   LED_G -> PB0 (TIM3_CH3),?????
- *   LED_B -> PB1 (TIM3_CH4),?????
- *   RGB LED ???? 3V3(??),???? 0 ???? 1 ??
- *
- * ??:? -> ? -> ? -> ? -> ? -> ?(??) -> ? -> ??
- * ?????? 1 ?,? COLOR_HOLD_MS ???????
- *
- * Keil ????:Device ? STM32F103VE,???????;
- * system_stm32f10x.c ??????,SystemCoreClock ??????? 72MHz?
- */
+  * @file    main.c
+  * @brief   野火"指南者" STM32F103VET6 —— 工程统一入口（协调所有模块）
+  *
+  * 【协调运行说明】
+  * User 目录及工程目录下的几个模块控制的是同一批硬件：
+  *   key_exti.c          -> 中断版：KEY1 控七色灯、KEY2 控蜂鸣器（本任务要求）
+  *   key_rgb_beep.c      -> 轮询版：功能与中断版完全相同
+  *   fengming.c          -> SOS 蜂鸣器（同样占用 PA8）
+  *   main_key_rgb_beep.c -> 旧备用入口（入口函数已改名，不参与调度）
+  *
+  * 若让它们同时真正运行，会互相抢占同一批 GPIO 和 SysTick，必然冲突。
+  * 因此这里用 DEMO_SEL 选择"当前运行哪一套"：同一时刻只有一套接管硬件，
+  * 既互不冲突，又能随时切换查看每个模块的效果。
+  *   DEMO_SEL = 1  -> 中断版（默认，满足本任务"必须用中断"的要求）
+  *   DEMO_SEL = 2  -> 轮询版 key_rgb_beep
+  *   DEMO_SEL = 3  -> SOS 蜂鸣器 fengming
+  *
+  * 所有 .c 文件都已加入工程参与编译（无雪花）；未被选中的模块不会被调用，
+  * 因此不会干扰硬件，代码也全部保留。
+  *
+  * 原理图连接：
+  *   KEY1 -> PA0(WKUP) 按下=高电平，EXTI0 上升沿；KEY2 -> PC13 按下=高电平，EXTI13 上升沿
+  *   RGB  -> R:PB5 G:PB0 B:PB1 共阳低电平点亮；BEEP -> PA8 高电平响
+  */
 #include "stm32f10x.h"
 
-/* ---------- ???? ---------- */
-#define LED_R_PIN    ((uint16_t)(1u << 5))   /* PB5:? */
-#define LED_G_PIN    ((uint16_t)(1u << 0))   /* PB0:? */
-#define LED_B_PIN    ((uint16_t)(1u << 1))   /* PB1:? */
-#define LED_ALL_PIN  ((uint16_t)(LED_R_PIN | LED_G_PIN | LED_B_PIN))
+/* ============ 运行模块选择：改这里的数字即可切换 ============ */
+#ifndef DEMO_SEL
+#define DEMO_SEL   1      /* 1=中断版(默认)  2=轮询版  3=SOS蜂鸣器 */
+#endif
 
-#define COLOR_HOLD_MS  1000u
+#if   (DEMO_SEL == 1)
+#include "key_exti.h"
+#elif (DEMO_SEL == 2)
+#include "key_rgb_beep.h"
+#elif (DEMO_SEL == 3)
+#include "beep_sos.h"
+#endif
 
-/* ---------- ???:on_bits ?? 1 ???????? ---------- */
-typedef enum {
-    COLOR_RED = 0,
-    COLOR_YELLOW,
-    COLOR_GREEN,
-    COLOR_CYAN,
-    COLOR_BLUE,
-    COLOR_MAGENTA,
-    COLOR_WHITE,
-    COLOR_COUNT
-} color_index_t;
-
-static const uint16_t color_mask[COLOR_COUNT] = {
-    LED_R_PIN,                                /* ?   R     */
-    LED_R_PIN | LED_G_PIN,                    /* ?   R+G   */
-    LED_G_PIN,                                /* ?   G     */
-    LED_G_PIN | LED_B_PIN,                    /* ?   G+B   */
-    LED_B_PIN,                                /* ?   B     */
-    LED_R_PIN | LED_B_PIN,                    /* ?   R+B   */
-    LED_R_PIN | LED_G_PIN | LED_B_PIN          /* ?   R+G+B */
-};
-
-/* ---------- ????:?? SysTick,??????? ---------- */
+/* 简单毫秒延时（仅 DEMO 3 使用；SysTick 轮询，不占用中断） */
+#if (DEMO_SEL == 3)
 static void delay_ms(uint32_t ms)
 {
-    uint32_t reload = SystemCoreClock / 1000u;   /* 1ms ?????? */
-
-    if (reload == 0u) {
-        reload = 1u;
-    }
-    reload -= 1u;
-
-    while (ms-- > 0u) {
+    uint32_t reload = (SystemCoreClock / 1000u) - 1u;
+    while (ms-- > 0u)
+    {
         SysTick->LOAD = reload;
         SysTick->VAL  = 0u;
-        /* ??????,?????,???? SysTick ?? */
         SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk | SysTick_CTRL_ENABLE_Msk;
-        while ((SysTick->CTRL & SysTick_CTRL_COUNTFLAG_Msk) == 0u) {
-            /* ????? 0 */
-        }
+        while ((SysTick->CTRL & SysTick_CTRL_COUNTFLAG_Msk) == 0u) { }
         SysTick->CTRL = 0u;
     }
 }
-
-/* ---------- GPIO ??? ---------- */
-static void RGB_LED_Init(void)
-{
-    extern void SystemInit(void);
-
-    SystemInit();                              /* ???????,???????? */
-    RCC->APB2ENR |= RCC_APB2ENR_IOPBEN;        /* ?? GPIOB ?? */
-
-    /* PB0 / PB1 / PB5 ??????? */
-    GPIOB->CRL &= ~((0xFuL << (4u * 0)) |
-                    (0xFuL << (4u * 1)) |
-                    (0xFuL << (4u * 5)));
-    /* CNF=00 ????,MODE=01 ?? 10MHz */
-    GPIOB->CRL |= ((0x1uL << (4u * 0)) |
-                   (0x1uL << (4u * 1)) |
-                   (0x1uL << (4u * 5)));
-
-    /* ?? LED:????????,?????? */
-    GPIOB->BSRR = (uint32_t)LED_ALL_PIN;
-}
-
-/* ---------- ????(?????) ---------- */
-static void RGB_LED_SetColor(uint16_t on_bits)
-{
-    GPIOB->BSRR = (uint32_t)LED_ALL_PIN;       /* ??????? */
-    GPIOB->BRR  = (uint32_t)on_bits;           /* ????????? */
-}
+#endif
 
 int main(void)
 {
-    uint8_t i = 0u;
-
-    RGB_LED_Init();
-
-    while (1) {
-        RGB_LED_SetColor(color_mask[i]);
-        delay_ms(COLOR_HOLD_MS);
-
-        i++;
-        if (i >= (uint8_t)COLOR_COUNT) {
-            i = 0u;
-        }
+#if (DEMO_SEL == 1)
+    /* 中断版：按键由 EXTI 中断处理，主循环只跑七色灯 */
+    KEY_EXTI_Init();
+    while (1)
+    {
+        KEY_EXTI_Task();
     }
+
+#elif (DEMO_SEL == 2)
+    /* 轮询版：主循环里扫描按键 */
+    KEY_RGB_BEEP_Init();
+    while (1)
+    {
+        KEY_RGB_BEEP_Task();
+    }
+
+#elif (DEMO_SEL == 3)
+    /* SOS 蜂鸣器演示 */
+    BEEP_SOS_Init();
+    while (1)
+    {
+        BEEP_SOS_Play();
+        delay_ms(1000u);
+    }
+#endif
 }

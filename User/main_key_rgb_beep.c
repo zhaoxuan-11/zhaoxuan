@@ -14,7 +14,13 @@
 #include "stm32f10x.h"
 #include "key_rgb_beep.h"
 
-int main(void)
+/*
+ * 【冲突修复】本工程唯一的程序入口在 User/main.c。
+ * 原函数名 main() 会与 main.c 的 main() 重复定义，导致链接报错
+ * "Symbol main multiply defined"。这里改名为普通函数保留，
+ * 不再作为程序入口，文件本身不做删除。
+ */
+int KEY_RGB_BEEP_MainUnused(void)
 {
     KEY_RGB_BEEP_Init();
 
