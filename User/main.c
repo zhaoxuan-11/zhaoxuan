@@ -12,9 +12,10 @@
   * 若让它们同时真正运行，会互相抢占同一批 GPIO 和 SysTick，必然冲突。
   * 因此这里用 DEMO_SEL 选择"当前运行哪一套"：同一时刻只有一套接管硬件，
   * 既互不冲突，又能随时切换查看每个模块的效果。
-  *   DEMO_SEL = 1  -> 中断版（默认，满足本任务"必须用中断"的要求）
-  *   DEMO_SEL = 2  -> 轮询版 key_rgb_beep
-  *   DEMO_SEL = 3  -> SOS 蜂鸣器 fengming
+ *   DEMO_SEL = 1  -> 中断版（默认，满足本任务"必须用中断"的要求）
+ *   DEMO_SEL = 2  -> 轮询版 key_rgb_beep
+ *   DEMO_SEL = 3  -> SOS 蜂鸣器 fengming
+ *   DEMO_SEL = 4  -> 串口回响 usart_echo（USART1，PA9/PA10，115200）
   *
   * 所有 .c 文件都已加入工程参与编译（无雪花）；未被选中的模块不会被调用，
   * 因此不会干扰硬件，代码也全部保留。
@@ -27,7 +28,7 @@
 
 /* ============ 运行模块选择：改这里的数字即可切换 ============ */
 #ifndef DEMO_SEL
-#define DEMO_SEL   1      /* 1=中断版(默认)  2=轮询版  3=SOS蜂鸣器 */
+#define DEMO_SEL   4      /* 1=中断按键  2=轮询  3=SOS蜂鸣器  4=串口回响(当前) */
 #endif
 
 #if   (DEMO_SEL == 1)
@@ -36,6 +37,8 @@
 #include "key_rgb_beep.h"
 #elif (DEMO_SEL == 3)
 #include "beep_sos.h"
+#elif (DEMO_SEL == 4)
+#include "usart_echo.h"
 #endif
 
 /* 简单毫秒延时（仅 DEMO 3 使用；SysTick 轮询，不占用中断） */
@@ -79,6 +82,14 @@ int main(void)
     {
         BEEP_SOS_Play();
         delay_ms(1000u);
+    }
+
+#elif (DEMO_SEL == 4)
+    /* 串口回响：收到什么就原样发回，回响在 USART1 接收中断中完成 */
+    USART_ECHO_Init();
+    while (1)
+    {
+        USART_ECHO_Task();
     }
 #endif
 }
