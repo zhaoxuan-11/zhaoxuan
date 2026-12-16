@@ -16,19 +16,22 @@
  *   DEMO_SEL = 2  -> 轮询版 key_rgb_beep
  *   DEMO_SEL = 3  -> SOS 蜂鸣器 fengming
  *   DEMO_SEL = 4  -> 串口回响 usart_echo（USART1，PA9/PA10，115200）
-  *
-  * 所有 .c 文件都已加入工程参与编译（无雪花）；未被选中的模块不会被调用，
+ *   DEMO_SEL = 5  -> DHT11 温湿度 + K1七色灯 + K2蜂鸣器（当前，USART1 115200）
+ *
+ * 所有 .c 文件都已加入工程参与编译（无雪花）；未被选中的模块不会被调用，
   * 因此不会干扰硬件，代码也全部保留。
   *
   * 原理图连接：
   *   KEY1 -> PA0(WKUP) 按下=高电平，EXTI0 上升沿；KEY2 -> PC13 按下=高电平，EXTI13 上升沿
-  *   RGB  -> R:PB5 G:PB0 B:PB1 共阳低电平点亮；BEEP -> PA8 高电平响
-  */
+ *   RGB  -> R:PB5 G:PB0 B:PB1 共阳低电平点亮；BEEP -> PA8 高电平响
+ *   DHT11 DATA -> PE6（板载上拉，默认不焊传感器）；USART1 TX/RX -> PA9/PA10
+ *   K1 -> PA0 按下亮七色灯(PB5/PB0/PB1)  K2 -> PC13 按下蜂鸣器(PA8)响
+ */
 #include "stm32f10x.h"
 
 /* ============ 运行模块选择：改这里的数字即可切换 ============ */
 #ifndef DEMO_SEL
-#define DEMO_SEL   4      /* 1=中断按键  2=轮询  3=SOS蜂鸣器  4=串口回响(当前) */
+#define DEMO_SEL   5      /* 1=中断按键 2=轮询 3=SOS蜂鸣器 4=串口回响 5=DHT11(当前) */
 #endif
 
 #if   (DEMO_SEL == 1)
@@ -39,6 +42,8 @@
 #include "beep_sos.h"
 #elif (DEMO_SEL == 4)
 #include "usart_echo.h"
+#elif (DEMO_SEL == 5)
+#include "dht11.h"
 #endif
 
 /* 简单毫秒延时（仅 DEMO 3 使用；SysTick 轮询，不占用中断） */
@@ -90,6 +95,14 @@ int main(void)
     while (1)
     {
         USART_ECHO_Task();
+    }
+
+#elif (DEMO_SEL == 5)
+    /* DHT11 温湿度 + K1 七色灯 + K2 蜂鸣器，均通过 USART1 反馈到调试助手 */
+    DHT11_Init();
+    while (1)
+    {
+        DHT11_Task();
     }
 #endif
 }
