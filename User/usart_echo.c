@@ -100,10 +100,12 @@ static volatile uint32_t s_cmd_rx_ms   = 0u;   /* 收到末字符的时间戳(ms
  *  中断服务函数：SysTick_Handler —— 1ms 时基
  *  每次中断给毫秒计数加 1，供主循环做精准定时与静默判定。
  * ============================================================ */
+#ifndef FREERTOS_BUILD   /* FreeRTOS 接管 SysTick；裸机版本保留此 1ms 时基 */
 void SysTick_Handler(void)
 {
     s_tick_ms++;
 }
+#endif
 
 /* ============================================================
  *  内部函数：LED_SetColor —— 设置七色灯颜色
@@ -243,8 +245,10 @@ void USART_ECHO_Init(void)
     NVIC_InitStructure.NVIC_IRQChannelCmd                = ENABLE;
     NVIC_Init(&NVIC_InitStructure);
 
+#ifndef FREERTOS_BUILD   /* FreeRTOS 已配置 SysTick，裸机版本才重复配置 */
     /* 8) 配置 SysTick：1ms 中断一次（SystemCoreClock 默认 72MHz） */
     SysTick_Config(SystemCoreClock / 1000u);
+#endif
 
     /* 9) 使能 USART1 并给出上电提示 */
     USART_Cmd(ECHO_USART, ENABLE);
