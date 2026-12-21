@@ -1,25 +1,26 @@
 /*
- * 模块：dht11.c —— DHT11 温湿度 + K1 七色灯 + K2 蜂鸣器 + USART1 上报
- * 目标：STM32F103VET6（野火"指南者"），DEMO_SEL = 5
+ * 模块：dht11.c —— 底层硬件驱动(纯驱动,任务逻辑已拆到独立文件)
+ * 目标：STM32F103VET6（野火"指南者"）
  *
- * 硬件连接（依据野火指南者原理图 2020-05-06）：
- *   DHT11 DATA -> PE6，板载 2.7k 上拉；USART1 TX/RX -> PA9/PA10（115200 8N1）
+ * 本文件只负责底层硬件操作,不含任何任务循环：
+ *   - DWT us/ms 时基(不占 SysTick、不定义中断,与 FreeRTOS 时基无冲突)
+ *   - USART1 串口收发字节
+ *   - DHT11 单总线读取
+ *   - 七色灯 / 按键 / 蜂鸣器的底层操作
+ *
+ * 4 个业务任务分别在: dht11_task.c / key_task.c / led_task.c / beep_task.c
+ * 各任务通过 dht11.h 声明的底层 API 操作硬件,通过 app_config.h 的共享标志通信。
+ *
+ * 硬件连接：
+ *   DHT11 DATA -> PE6；USART1 TX/RX -> PA9/PA10（115200 8N1）
  *   KEY1 -> PA0(按下=高)   KEY2 -> PC13(按下=高)
  *   RGB  -> PB5/PB0/PB1 共阳(低电平点亮)   BEEP -> PA8(高电平响)
- *
- * DHT11 单总线时序（奥松说明书 2022-12 版 5.2/5.3）：
- *   起始拉低 18~30ms(用20ms) -> 释放 10~35us(用30us) -> 应答低83us+高87us
- *   -> 40bit(每bit先低54us，再高24us=0/71us=1) -> 校验=前4字节和
- *   两次通信间隔至少 2s。
- *
- * 时基：用 Cortex-M3 的 DWT 周期计数器(CYCCNT)做 us/ms 计时，不占用
- *       SysTick、不定义任何中断服务函数，故与工程内 key_exti.c /
- *       usart_echo.c 的中断函数完全不冲突。
- * 按键：主循环轮询 + 时间戳消抖(20ms)，非阻塞；DHT11_Read 阻塞约 25ms，
- *       但每 2s 才一次，对按键响应影响可忽略。
  */
 
 #include "dht11.h"
+#include "app_config.h"
+#include "FreeRTOS.h"
+#include "semphr.h"
 
 /* ---------------- DWT 周期计数器（Cortex-M3 标配，直接寄存器访问） ---------------- */
 #define DWT_CTRL_REG    (*(volatile uint32_t *)0xE0001000u)
@@ -31,24 +32,18 @@
 #define TICKS_PER_US    (SystemCoreClock / 1000000u)     /* 72MHz -> 72 */
 #define NOW_MS()        (DWT_CYCCNT_REG / (SystemCoreClock / 1000u))
 
-/* ---------------- 参数 ---------------- */
+/* ---------------- DHT11 时序参数 ---------------- */
 #define DHT11_BAUDRATE          115200u
 #define DHT11_START_LOW_US      20000u
 #define DHT11_RELEASE_US        30u
 #define DHT11_BIT_SAMPLE_US     40u
 #define DHT11_WAIT_TIMEOUT_US   100u
-#define DHT11_SAMPLE_INTERVAL   2000u    /* 温湿度上报间隔 2s */
 
-#define LED_COLOR_HOLD_MS       600u     /* 七色灯每色保持 600ms */
-#define BEEP_ON_MS              120u     /* 蜂鸣器单次响 120ms */
-#define KEY_DEBOUNCE_MS         20u      /* 按键消抖 20ms */
-
-/* ---------------- 引脚：DHT11 ---------------- */
+/* ---------------- 引脚：DHT11 / USART1 ---------------- */
 #define DHT11_PORT              GPIOE
 #define DHT11_PIN               GPIO_Pin_6
 #define DHT11_PORT_CLK          RCC_APB2Periph_GPIOE
 
-/* ---------------- 引脚：USART1 ---------------- */
 #define DHT11_USART             USART1
 #define DHT11_TX_PORT           GPIOA
 #define DHT11_TX_PIN            GPIO_Pin_9
@@ -57,32 +52,12 @@
 #define DHT11_USART_CLK         RCC_APB2Periph_USART1
 #define DHT11_TX_PORT_CLK       RCC_APB2Periph_GPIOA
 
-/* ---------------- 引脚：按键 / 七色灯 / 蜂鸣器 ---------------- */
-#define KEY1_PORT               GPIOA
-#define KEY1_PIN                GPIO_Pin_0      /* PA0，按下=高 */
-#define KEY2_PORT               GPIOC
-#define KEY2_PIN                GPIO_Pin_13     /* PC13，按下=高 */
-
-#define LED_PORT                GPIOB
-#define LED_R_PIN               GPIO_Pin_5
-#define LED_G_PIN               GPIO_Pin_0
-#define LED_B_PIN               GPIO_Pin_1
-#define LED_ALL_PIN             (LED_R_PIN | LED_G_PIN | LED_B_PIN)
-
-#define BEEP_PORT               GPIOA
-#define BEEP_PIN                GPIO_Pin_8      /* 高电平响 */
-#define BEEP_ON()               GPIO_SetBits(BEEP_PORT, BEEP_PIN)
-#define BEEP_OFF()              GPIO_ResetBits(BEEP_PORT, BEEP_PIN)
-
 #define DHT11_OUT_LOW()         GPIO_ResetBits(DHT11_PORT, DHT11_PIN)
 #define DHT11_OUT_HIGH()        GPIO_SetBits(DHT11_PORT, DHT11_PIN)
 #define DHT11_READ_PIN()        GPIO_ReadInputDataBit(DHT11_PORT, DHT11_PIN)
 
-/* 共阳：通道 bit=1 表示点亮(输出低) */
-#define C_RED                   (0x01u)
-#define C_GREEN                 (0x02u)
-#define C_BLUE                  (0x04u)
-static const uint8_t seven_colors[7] =
+/* ---------------- 七色灯颜色表(任务文件通过 dht11.h extern 访问) ---------------- */
+const uint8_t seven_colors[7] =
 {
     C_RED,
     C_GREEN,
@@ -93,20 +68,15 @@ static const uint8_t seven_colors[7] =
     C_RED  | C_GREEN | C_BLUE   /* 白 */
 };
 
-/* ---------------- 运行状态 ---------------- */
-static volatile uint8_t  s_led_on        = 0u;   /* 七色灯开关 */
-static uint8_t           s_color_index   = 0u;
-static uint32_t          s_color_ms      = 0u;
-static uint8_t           s_beep_on       = 0u;
-static uint32_t          s_beep_off_ms   = 0u;
-static uint32_t          s_last_read_ms  = 0u;
-static uint8_t           s_key1_last     = 0u;   /* 上次电平：0=未按,1=按下 */
-static uint32_t          s_key1_edge_ms  = 0u;
-static uint8_t           s_key2_last     = 0u;
-static uint32_t          s_key2_edge_ms  = 0u;
+/* ---- 任务间共享状态:跨任务读写,必须加 volatile(定义在 app_config.h 有 extern) ---- */
+volatile uint8_t g_led_on   = 0u;   /* KEY 写,LED 读:七色灯开关 */
+volatile uint8_t g_beep_req = 0u;   /* KEY 写,BEEP 读后清零:蜂鸣器响一声请求 */
+
+/* ---- 串口互斥量:保护多个任务对 USART1 的发送 ---- */
+static SemaphoreHandle_t g_uart_mux = NULL;
 
 /* ============================================================
- *  时基与延时
+ *  时基与延时(内部使用)
  * ============================================================ */
 static void DWT_Init(void)
 {
@@ -148,9 +118,9 @@ static uint8_t DHT11_WaitForLevel(uint8_t target, uint32_t timeout_us)
 }
 
 /* ============================================================
- *  串口发送（轮询）
+ *  串口发送（轮询）—— 供各任务在互斥锁保护下调用
  * ============================================================ */
-static void DHT11_SendByte(uint16_t ch)
+void DHT11_SendByte(uint16_t ch)
 {
     while (USART_GetFlagStatus(DHT11_USART, USART_FLAG_TXE) == RESET)
     {
@@ -158,7 +128,7 @@ static void DHT11_SendByte(uint16_t ch)
     USART_SendData(DHT11_USART, ch);
 }
 
-static void DHT11_SendString(const char *str)
+void DHT11_SendString(const char *str)
 {
     while (*str != '\0')
     {
@@ -167,7 +137,7 @@ static void DHT11_SendString(const char *str)
     }
 }
 
-static void DHT11_SendDec(uint8_t val)
+void DHT11_SendDec(uint8_t val)
 {
     if (val >= 100u)
     {
@@ -187,9 +157,9 @@ static void DHT11_SendDec(uint8_t val)
 }
 
 /* ============================================================
- *  七色灯
+ *  七色灯底层
  * ============================================================ */
-static void LED_SetColor(uint8_t color)
+void LED_SetColor(uint8_t color)
 {
     if (color & C_RED)   { GPIO_ResetBits(LED_PORT, LED_R_PIN); }
     else                 { GPIO_SetBits(LED_PORT, LED_R_PIN); }
@@ -204,8 +174,8 @@ static void LED_SetColor(uint8_t color)
 /* ============================================================
  *  按键检测：返回 1 表示检测到一次新的按下（上升沿 + 20ms 消抖）
  * ============================================================ */
-static uint8_t KEY_Check(GPIO_TypeDef *port, uint16_t pin,
-                         uint8_t *last_level, uint32_t *edge_ms)
+uint8_t KEY_Check(GPIO_TypeDef *port, uint16_t pin,
+                  uint8_t *last_level, uint32_t *edge_ms)
 {
     uint8_t level;
     uint8_t pressed = 0u;
@@ -221,7 +191,7 @@ static uint8_t KEY_Check(GPIO_TypeDef *port, uint16_t pin,
     }
 
     if ((level != 0u) && (*edge_ms != 0u) &&
-        (uint32_t)(now - *edge_ms) >= KEY_DEBOUNCE_MS)
+        (uint32_t)(now - *edge_ms) >= 20u)   /* 20ms 消抖 */
     {
         pressed = 1u;
         *edge_ms = 0u;                  /* 本次按下已处理，避免长按重复触发 */
@@ -236,7 +206,7 @@ static uint8_t KEY_Check(GPIO_TypeDef *port, uint16_t pin,
 }
 
 /* ============================================================
- *  函数：DHT11_Init
+ *  函数：DHT11_Init —— 一次性硬件初始化(调度器启动前由 main 调用)
  * ============================================================ */
 void DHT11_Init(void)
 {
@@ -282,7 +252,7 @@ void DHT11_Init(void)
     USART_Init(DHT11_USART, &USART_InitStructure);
     USART_Cmd(DHT11_USART, ENABLE);
 
-    /* 6) 按键：PA0 / PC13 浮空输入（外部 4.7k 下拉，按下=高） */
+    /* 6) 按键：PA0 / PC13 浮空输入（外部下拉，按下=高） */
     GPIO_InitStructure.GPIO_Pin   = KEY1_PIN;
     GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_IN_FLOATING;
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
@@ -307,11 +277,27 @@ void DHT11_Init(void)
     Delay_ms(2000u);
     (void)DHT11_Read(&dummy);
 
-    s_last_read_ms = NOW_MS();
-    s_color_ms     = s_last_read_ms;
-    s_beep_off_ms  = s_last_read_ms;
+    /* 10) 创建串口互斥量(调度器启动前、由 main 调用本函数时创建) */
+    g_uart_mux = xSemaphoreCreateMutex();
 
-    DHT11_SendString("\r\nDHT11+KEY Demo ready: K1=7-color LED, K2=BEEP, USART1=115200\r\n");
+    DHT11_SendString("\r\nMultiTask ready: K1=7-color LED, K2=BEEP, DHT11=2s, USART1=115200\r\n");
+}
+
+/* ============ 串口互斥锁的对外接口(供各任务安全使用串口) ============ */
+void DHT11_Lock(void)
+{
+    if (g_uart_mux != NULL)
+    {
+        xSemaphoreTake(g_uart_mux, portMAX_DELAY);
+    }
+}
+
+void DHT11_Unlock(void)
+{
+    if (g_uart_mux != NULL)
+    {
+        xSemaphoreGive(g_uart_mux);
+    }
 }
 
 /* ============================================================
@@ -382,90 +368,4 @@ uint8_t DHT11_Read(DHT11_Data_TypeDef *data)
     data->temperature_dec = (uint8_t)(bytes[3] & 0x7Fu);
 
     return 0u;
-}
-
-/* ============================================================
- *  函数：DHT11_Task
- *  非阻塞：按键轮询 + 七色灯换色 + 蜂鸣器定时 + 2s 温湿度上报
- * ============================================================ */
-void DHT11_Task(void)
-{
-    DHT11_Data_TypeDef data;
-    uint8_t ret;
-    uint32_t now;
-
-    /* ---- K1：七色灯亮/灭切换 ---- */
-    if (KEY_Check(KEY1_PORT, KEY1_PIN, &s_key1_last, &s_key1_edge_ms) != 0u)
-    {
-        s_led_on = (uint8_t)(s_led_on == 0u ? 1u : 0u);
-        if (s_led_on != 0u)
-        {
-            s_color_index = 0u;
-            s_color_ms    = NOW_MS();
-            LED_SetColor(seven_colors[0]);
-            DHT11_SendString("\r\n[KEY1] 7-color LED ON");
-        }
-        else
-        {
-            LED_SetColor(0u);
-            DHT11_SendString("\r\n[KEY1] 7-color LED OFF");
-        }
-    }
-
-    /* ---- K2：蜂鸣器响 120ms ---- */
-    if (KEY_Check(KEY2_PORT, KEY2_PIN, &s_key2_last, &s_key2_edge_ms) != 0u)
-    {
-        BEEP_ON();
-        s_beep_on     = 1u;
-        s_beep_off_ms = NOW_MS();
-        DHT11_SendString("\r\n[KEY2] BEEP 120ms");
-    }
-
-    now = NOW_MS();
-
-    if ((s_beep_on != 0u) && (uint32_t)(now - s_beep_off_ms) >= BEEP_ON_MS)
-    {
-        BEEP_OFF();
-        s_beep_on = 0u;
-    }
-
-    /* ---- 七色灯每 600ms 换一色 ---- */
-    if ((s_led_on != 0u) && (uint32_t)(now - s_color_ms) >= LED_COLOR_HOLD_MS)
-    {
-        s_color_ms = now;
-        s_color_index = (uint8_t)((s_color_index + 1u) % 7u);
-        LED_SetColor(seven_colors[s_color_index]);
-    }
-
-    /* ---- 每 2s 上报温湿度（DHT11_Read 内部阻塞约 25ms） ---- */
-    if ((uint32_t)(now - s_last_read_ms) >= DHT11_SAMPLE_INTERVAL)
-    {
-        s_last_read_ms = now;
-        ret = DHT11_Read(&data);
-
-        if (ret == 0u)
-        {
-            DHT11_SendString("\r\n[DHT11] Humidity: ");
-            DHT11_SendDec(data.humidity_int);
-            DHT11_SendByte((uint16_t)'.');
-            DHT11_SendDec(data.humidity_dec);
-            DHT11_SendString(" %RH | Temperature: ");
-            if (data.temperature_neg != 0u)
-            {
-                DHT11_SendByte((uint16_t)'-');
-            }
-            DHT11_SendDec(data.temperature_int);
-            DHT11_SendByte((uint16_t)'.');
-            DHT11_SendDec(data.temperature_dec);
-            DHT11_SendString(" C | Checksum OK");
-        }
-        else if (ret == 1u)
-        {
-            DHT11_SendString("\r\n[DHT11] No response. Check PE6 wiring/power.");
-        }
-        else
-        {
-            DHT11_SendString("\r\n[DHT11] Checksum error, data discarded.");
-        }
-    }
 }
