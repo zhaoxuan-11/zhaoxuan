@@ -4,9 +4,10 @@
  *
  * 功能:
  *   - 上电 ILI9341_Init() 点亮液晶(底层 FSMC 驱动)
- *   - 两个页面循环显示:K1 按一次切到另一页
+ *   - 三个页面循环显示:K1 切下一页, 点屏幕底部按钮进入/退出步数页
  *       页1:温湿度实时监测(来自 DHT11 任务共享数据)
  *       页2:姓名 赵烜 / 学号 249051191012
+ *       页3:MPU6050 计步(晃一下加一步)
  *   - 200ms 刷新一次
  *
  * 汉字用 U16 Unicode 码点 + 独立点阵字库(lcd_font)直接绘制到 GRAM。
@@ -18,12 +19,15 @@
 #include "app_config.h"
 #include "dht11.h"
 #include "bsp_ili9341_lcd.h"
+#include "mpu6050.h"
+#include "xpt2046.h"
 
 /* U16 类型(原由 GUI.h 提供,现独立定义) */
 typedef unsigned short U16;
 
-/* ============ K1 切页标志 ============ */
-volatile uint8_t g_page_req = 0u;
+/* ============ 切页/按钮共享标志 ============ */
+volatile uint8_t g_page_req = 0u;   /* 下一页(K1 / 触摸非按钮区) */
+volatile uint8_t g_btn_req  = 0u;   /* 屏幕底部按钮点击 */
 
 /* ============ DHT11 任务 -> GUI 任务共享数据 ============ */
 volatile uint8_t g_gui_humi_int  = 0u;
@@ -46,6 +50,11 @@ static const U16 s_state[]  = {0x72B6,0x6001,0xFF1A,0};                    /* �
 static const U16 s_ok[]     = {0x91C7,0x96C6,0x6B63,0x5E38,0};             /* 采集正常 */
 static const U16 s_noresp[] = {0x65E0,0x54CD,0x5E94,0};                    /* 无响应 */
 static const U16 s_tip[]    = {0x6309,0x004B,0x0031,0x5207,0x6362,0x9875,0x9762,0}; /* 按K1切换页面 */
+
+static const U16 s_title_step[] = {0x6B65,0x6570,0x76D1,0x6D4B,0};         /* 步数监测(标题) */
+static const U16 s_step_head[]  = {0x6B65,0x6570,0xFF1A,0};                /* 步数： */
+static const U16 s_btn_step[]   = {0x6B65,0x6570,0};                       /* 步数(按钮) */
+static const U16 s_btn_back[]   = {0x8FD4,0x56DE,0};                       /* 返回(按钮) */
 
 /* ============ 辅助函数 ============ */
 
@@ -73,6 +82,25 @@ static void DrawHeader(const U16 *title)
     LCD_FillRect(0u, 0u, 239u, 39u, LCD_COLOR_BLUE);
     LCD_DrawStr(title, 12u, 10u, LCD_COLOR_WHITE, LCD_COLOR_BLUE);
     LCD_FillRect(0u, 40u, 239u, 42u, LCD_COLOR_YELLOW);
+}
+
+/* 画屏幕底部按钮(边界与 xpt2046.h 的 BTN_X0/X1/Y0/Y1 一致) */
+static void DrawButton(const U16 *text)
+{
+    uint16_t tw;
+    LCD_FillRect(BTN_X0, BTN_Y0, BTN_X1, BTN_Y1, LCD_COLOR_BLUE);       /* 填充 */
+    /* 边框 */
+    LCD_FillRect(BTN_X0, BTN_Y0, BTN_X1, (uint16_t)(BTN_Y0 + 1u), LCD_COLOR_WHITE);
+    LCD_FillRect(BTN_X0, (uint16_t)(BTN_Y1 - 1u), BTN_X1, BTN_Y1, LCD_COLOR_WHITE);
+    LCD_FillRect(BTN_X0, BTN_Y0, (uint16_t)(BTN_X0 + 1u), BTN_Y1, LCD_COLOR_WHITE);
+    LCD_FillRect((uint16_t)(BTN_X1 - 1u), BTN_Y0, BTN_X1, BTN_Y1, LCD_COLOR_WHITE);
+    /* 文字居中: 每个 16px 字 */
+    tw = 0u;
+    while (text[tw] != 0u) { tw++; }
+    LCD_DrawStr(text,
+                (uint16_t)(BTN_X0 + (BTN_X1 - BTN_X0 + 1u - tw * 16u) / 2u),
+                (uint16_t)(BTN_Y0 + (BTN_Y1 - BTN_Y0 - 16u) / 2u),
+                LCD_COLOR_WHITE, LCD_COLOR_BLUE);
 }
 
 /* 页1:温湿度 */
@@ -108,7 +136,7 @@ static void DrawPageDHT(void)
         LCD_DrawStr(s_noresp, 84u, 140u, LCD_COLOR_RED, LCD_COLOR_BLACK);
     }
 
-    LCD_DrawStr(s_tip, 8u, 296u, LCD_COLOR_CYAN, LCD_COLOR_BLACK);
+    DrawButton(s_btn_step);   /* 底部按钮:进入步数页 */
 }
 
 /* 页2:个人信息 */
@@ -130,7 +158,20 @@ static void DrawPageInfo(void)
         }
     }
 
-    LCD_DrawStr(s_tip, 8u, 296u, LCD_COLOR_CYAN, LCD_COLOR_BLACK);
+    DrawButton(s_btn_step);   /* 底部按钮:进入步数页 */
+}
+
+/* 页3:MPU6050 计步 */
+static void DrawPageStep(void)
+{
+    DrawHeader(s_title_step);
+
+    LCD_DrawStr(s_step_head, 20u, 90u, LCD_COLOR_WHITE, LCD_COLOR_BLACK);
+    /* 步数大字显示(最多 5 位, 黄色) */
+    DrawDec(g_step_count, 5u, 100u, 130u, LCD_COLOR_YELLOW, LCD_COLOR_BLACK);
+
+    LCD_DrawStr(s_tip, 8u, 250u, LCD_COLOR_CYAN, LCD_COLOR_BLACK);
+    DrawButton(s_btn_back);   /* 底部按钮:返回 */
 }
 
 /* ============ 任务入口 ============ */
@@ -148,25 +189,37 @@ void GUI_TaskEntry(void *pvParameters)
     LCD_Clear(LCD_COLOR_BLACK);
     DHT11_SendByte('3');              /* DBG: 首屏清屏完成 */
 
-    /* ===== 正式显示: 两页循环, K1 切页 ===== */
+    /* ===== 正式显示: 三页循环, K1 切下一页, 底部按钮进入/退出步数页 ===== */
     for (;;)
     {
+        /* 底部按钮: 进入/退出步数页(步数页=2) */
+        if (g_btn_req != 0u)
+        {
+            g_btn_req = 0u;
+            page = (page == 2u) ? 0u : 2u;   /* 在步数页->回页0, 其它页->进步数页 */
+        }
+        /* 普通切页(K1 / 触摸非按钮区) */
         if (g_page_req != 0u)
         {
-            g_page_req = 0u;          /* 取走按键请求 */
-            page = (uint8_t)((page + 1u) % 2u);
+            g_page_req = 0u;
+            page = (uint8_t)((page + 1u) % 3u);
         }
 
         if (last_page != page)
         {
             last_page = page;
             LCD_Clear(LCD_COLOR_BLACK);
-            if (page == 0u)      { DrawPageDHT(); }
-            else                 { DrawPageInfo(); }
+            if      (page == 0u) { DrawPageDHT(); }
+            else if (page == 1u) { DrawPageInfo(); }
+            else                 { DrawPageStep(); }
         }
         else if (page == 0u)
         {
             DrawPageDHT();            /* 温湿度页周期刷新 */
+        }
+        else if (page == 2u)
+        {
+            DrawPageStep();           /* 步数页周期刷新(步数变化) */
         }
 
         vTaskDelay(pdMS_TO_TICKS(200u));

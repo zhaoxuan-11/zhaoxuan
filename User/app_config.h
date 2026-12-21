@@ -10,11 +10,13 @@
 #define KEY_TASK_STACK       128u
 #define LED_TASK_STACK       128u
 #define BEEP_TASK_STACK      128u
+#define MPU6050_TASK_STACK   256u
 
 #define DHT11_TASK_PRIO      2u      /* 温湿度:2s 一次,内部读取会阻塞,优先级居中 */
 #define KEY_TASK_PRIO        4u      /* 按键:要跟手,给最高 */
 #define LED_TASK_PRIO        2u      /* 七色灯:600ms 换色,不紧急 */
 #define BEEP_TASK_PRIO       2u      /* 蜂鸣器:响 120ms,不紧急 */
+#define MPU6050_TASK_PRIO    2u      /* MPU6050:100Hz 采样计步,不紧急 */
 
 /* ============ 任务周期参数 ============ */
 #define DHT11_SAMPLE_INTERVAL   2000u    /* 温湿度上报间隔 2s */
@@ -27,7 +29,8 @@ void DHT11_TaskEntry(void *pvParameters);   /* dht11_task.c —— 温湿度采�
 void KEY_TaskEntry(void *pvParameters);     /* key_task.c   —— 扫描 K1/K2,设置共享标志 */
 void LED_TaskEntry(void *pvParameters);     /* led_task.c   —— 七色灯循环显示 */
 void BEEP_TaskEntry(void *pvParameters);    /* beep_task.c  —— 蜂鸣器响 120ms */
-void GUI_TaskEntry(void *pvParameters);     /* gui_task.c   —— STemWin 液晶显示 + K1 切页 */
+void GUI_TaskEntry(void *pvParameters);     /* gui_task.c   —— 液晶显示 + K1/触摸切页 */
+void MPU6050_TaskEntry(void *pvParameters); /* mpu6050.c    —— 六轴 IMU 计步(晃一下加一步) */
 
 /* ============ GUI 任务参数 ============ */
 #define GUI_TASK_STACK       4096u   /* emWin GUI_Init+绘图调用链深,小栈会溢出触发 HardFault */

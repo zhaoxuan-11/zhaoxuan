@@ -8,14 +8,18 @@
   *   - key_task.c   :高频扫描 K1/K2,置位共享标志
   *   - led_task.c   :七色灯每 600ms 换色
  *   - beep_task.c  :蜂鸣器响 120ms 后自动关闭
- *   - gui_task.c   :STemWin 液晶显示(K1 切页),显示温湿度/姓名/学号
- * 底层硬件驱动在 dht11.c 与 User/lcd/,任务参数/共享标志在 app_config.h。
+ *   - gui_task.c   :液晶显示(K1/触摸切页),显示温湿度/姓名/学号/步数
+ *   - mpu6050.c    :MPU6050 六轴 IMU 软件 I2C 计步(晃一下加一步)
+ *   - xpt2046.c    :触摸屏坐标读取(底部按钮点击进入步数页)
+ * 底层硬件驱动在 dht11.c / User/lcd/ / mpu6050.c / xpt2046.c,任务参数在 app_config.h。
   * 空闲任务由内核自动创建。
   *
   * 外设连接:
-  *   DHT11 DATA -> PE6;USART1 TX/RX -> PA9/PA10(115200 8N1)
-  *   K1 -> PA0(按下七色灯亮/灭)  K2 -> PC13(按下蜂鸣器响 120ms)
-  */
+ *   DHT11 DATA -> PE6;USART1 TX/RX -> PA9/PA10(115200 8N1)
+ *   K1 -> PA0(切页)  K2 -> PC13(蜂鸣器响 120ms)
+ *   MPU6050: PB8=SCL, PB9=SDA (软件 I2C, AD0 接地)
+ *   触摸屏: PENIRQ=PE4, CS=PD13, CLK=PE0, DIN=PE2, DOUT=PE3
+ */
 #include "stm32f10x.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -67,6 +71,13 @@ int main(void)
                 GUI_TASK_STACK,
                 NULL,
                 GUI_TASK_PRIO,
+                NULL);
+
+    xTaskCreate(MPU6050_TaskEntry,
+                "MPU6050",
+                MPU6050_TASK_STACK,
+                NULL,
+                MPU6050_TASK_PRIO,
                 NULL);
 
     /* 启动调度器;正常情况不会返回 */
